@@ -36,7 +36,7 @@ def main(out: Path) -> None:
         descriptions=inference.BANDS,
     )
     result = inference.polygonize(out / "scores.tif", out / "fields.parquet")
-    assert result["fields"] == 2, result
+    assert result.fields == 2, result
     bbox = transform_bounds(
         profile["crs"], "EPSG:4326", 400_000, 4_639_000, 413_000, 4_650_000
     )

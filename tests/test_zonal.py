@@ -1,7 +1,6 @@
 import json
 from pathlib import Path
 
-import numpy as np
 import pyarrow.parquet as pq
 import pytest
 
@@ -9,8 +8,9 @@ rasterio = pytest.importorskip("rasterio")
 pytest.importorskip("exactextract")
 
 import duckdb
+import numpy as np
 
-from ftw_cli import zonal
+from ftw_cli import ValidationError, zonal
 
 
 def _raster(path, descriptions=("B04 2024-03-19", None)):
@@ -78,6 +78,26 @@ def test_stats_on_chosen_bands_and_a_second_raster(tmp_path):
     # The second raster's band shares the first's description, so it gets its name too.
     assert {"B04_2024_03_19_mean", "b_B04_2024_03_19_mean"} <= columns
     assert not any(c.startswith(("a_b2", "b_b2")) for c in columns)
+
+
+@pytest.mark.parametrize("band", [0, 3])
+def test_a_band_the_raster_lacks_is_a_validation_error(tmp_path, band):
+    fields, raster = _fields(tmp_path / "f.gpkg"), _raster(tmp_path / "r.tif")
+    with pytest.raises(ValidationError) as caught:
+        zonal.add(fields, [raster], tmp_path / "out.parquet", bands=[band])
+    assert caught.value.param == "bands"
+
+
+def test_unreadable_fields_or_raster_are_validation_errors(tmp_path):
+    fields, raster = _fields(tmp_path / "f.gpkg"), _raster(tmp_path / "r.tif")
+    garbage = tmp_path / "garbage.gpkg"
+    garbage.write_text("garbage")
+    with pytest.raises(ValidationError) as caught:
+        zonal.add(garbage, [raster], tmp_path / "out.parquet")
+    assert caught.value.param == "fields"
+    with pytest.raises(ValidationError) as caught:
+        zonal.add(fields, [garbage], tmp_path / "out.parquet")
+    assert caught.value.param == "raster"
 
 
 def test_traced_outline_counts_every_pixel(tmp_path):

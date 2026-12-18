@@ -1,13 +1,15 @@
 """Arguments shared by the ``ftw`` commands."""
 
-import importlib.util
+import re
 from pathlib import Path
 from typing import Annotated
 
 from cyclopts import Parameter, validators
 
-from ftw_cli import areas, output
+from ftw_cli import areas
 from ftw_cli.areas import BBox
+from ftw_cli.cli import output
+from ftw_cli.cli.geocode import geocode
 
 AreaArg = Annotated[
     str,
@@ -39,39 +41,41 @@ MinArea = Annotated[float | None, Parameter(help="Minimum field area, m².")]
 MaxArea = Annotated[float | None, Parameter(help="Maximum field area, m².")]
 MinScore = Annotated[float | None, Parameter(help="Minimum field score, 0-100.")]
 
-EXTRAS = {
-    "imagery": ("rasterio", "pystac_client", "planetary_computer"),
-    "inference": (
-        "rasterio",
-        "pystac_client",
-        "planetary_computer",
-        "onnxruntime",
-        "fbp",
-    ),
-    "stats": ("rasterio", "exactextract"),
-}
 LARGE_AREA_KM2 = 10_000
+# Numbers and commas only. Such text is always a bbox, even a malformed one, and
+# never a place name.
+NUMBERS = re.compile(r"^[\d\s,.+-]+$")
+VECTOR_SUFFIXES = {".geojson", ".json", ".gpkg", ".parquet", ".fgb", ".shp"}
+
+
+def is_bbox(text: str) -> bool:
+    return bool(NUMBERS.match(text))
+
+
+def is_file(text: str) -> bool:
+    """Whether AREA names a polygon file.
+
+    A known suffix counts even when the file is missing. That way a typo in a file
+    name fails as a missing file, instead of being sent to the geocoder.
+    """
+    path = Path(text)
+    return path.suffix.lower() in VECTOR_SUFFIXES or path.is_file()
 
 
 def parse_area(text: str) -> BBox:
-    """AREA as a bbox; a file or place name is echoed to stderr with its bbox."""
-    if areas.is_bbox(text):
+    """Turn AREA into a ``BBox``.
+
+    AREA can be a bbox, a polygon file, or a place name. For a file or a place name,
+    this prints the name and its bbox to stderr. That way people can see when a
+    place name matched the wrong place.
+
+    Areas larger than ``LARGE_AREA_KM2`` also print a warning that the query may
+    download several GB.
+    """
+    if is_bbox(text):
         return BBox.parse(text)
-    path = Path(text)
-    place = areas.from_file(path) if areas.is_file(text) else areas.geocode(text)
+    place = areas.from_file(Path(text)) if is_file(text) else geocode(text)
     output.stderr.print(f"[dim]{place.name}  →  {place.bbox}[/dim]")
     if (km2 := place.bbox.area_km2()) > LARGE_AREA_KM2:
         output.stderr.print(f"[yellow]{km2:,.0f} km² may read several GB.[/yellow]")
     return place.bbox
-
-
-def missing(extra: str) -> list[str]:
-    return [m for m in EXTRAS[extra] if importlib.util.find_spec(m) is None]
-
-
-def require(extra: str) -> None:
-    if gone := missing(extra):
-        raise SystemExit(
-            f"error: this command needs the {extra} extra ({', '.join(gone)} "
-            f"missing): pip install 'ftw-cli[{extra}]'"
-        )

@@ -52,7 +52,7 @@ fields  2017 █▅█▇▁▃▄▄▄ 2025  -14% since 2017
 ftw detect "Ames, Iowa" --year 2024 --out ames.gpkg
 ```
 
-This picks the least cloudy Sentinel-2 scenes near planting and harvest from the crop calendar, downloads them, runs a PRUE model (`prue-ccby-b5` by default, or `--model prue-ccby-b3` or `-b7`) through onnxruntime (on a GPU if there is one), and splits the result into fields with BoundaryVote ([ftw-fbp](https://pypi.org/project/ftw-fbp/)'s `FTW_2E`). A 10 km box takes about 30 seconds on a CPU. For the fields of the quarterly model behind the 2nd Edition, use `ftw data query`, which reads the published fields for 2017 to 2025 instead of running the model again. `--out` takes `.parquet`, `.gpkg`, `.geojson`, or `.fgb`; Parquet is fiboa GeoParquet with the model, BoundaryVote setting, and image date in its metadata. Output is in EPSG:4326 unless you pass `--crs`, either an EPSG code such as `3857` or `utm` to keep the imagery's UTM meters; `ftw data query --out` takes `--crs` too, where `utm` is the zone at the area's center. Each field is one Polygon with `score` (its mean field probability × 100, rounded, as in the 2nd Edition) and its mean field and boundary probabilities as `field_prob` and `boundary_prob`. The imagery and probabilities are deleted afterwards unless you pass `--keep DIR`. The steps are also separate commands:
+This picks the least cloudy Sentinel-2 scenes near planting and harvest from the crop calendar, downloads them, runs a PRUE model (`prue-ccby-b5` by default, or `--model prue-ccby-b3` or `-b7`) through onnxruntime (on a GPU if there is one), and splits the result into fields with BoundaryVote ([ftw-fbp](https://pypi.org/project/ftw-fbp/)'s `FTW_2E`). A 10 km box takes about 30 seconds on a CPU. For the fields of the quarterly model behind the 2nd Edition, use `ftw data query`, which reads the published fields for 2017 to 2025 instead of running the model again. `--out` takes `.parquet`, `.gpkg`, `.geojson`, or `.fgb`; Parquet is fiboa GeoParquet with the model, BoundaryVote setting, and later scene's date in its metadata. Output is in EPSG:4326 unless you pass `--crs`, either an EPSG code such as `3857` or `utm` to keep the imagery's UTM meters; `ftw data query --out` takes `--crs` too, where `utm` is the zone at the area's center. Each field is one Polygon with `score` (its mean field probability × 100, rounded, as in the 2nd Edition) and its mean field and boundary probabilities as `field_prob` and `boundary_prob`. The imagery and probabilities are deleted afterwards unless you pass `--keep DIR`, which keeps them there as `imagery.tif` and `scores.tif`. It prints `path`, `fields`, `crs`, `model`, `scenes` (the two scene ids), and `rasters_dir` (the `--keep` directory, or `null`). The steps are also separate commands:
 
 ```sh
 ftw imagery download "Ames, Iowa" --year 2024 --out ames.tif
@@ -60,7 +60,9 @@ ftw predict ames.tif --out scores.tif --model prue-ccby-b7
 ftw polygonize scores.tif --out fields.parquet
 ```
 
-`ftw models list` shows the models. They download once to `~/.cache/ftw-cli` (or `$FTW_CACHE_DIR`). The imagery and the field and boundary probabilities are Cloud Optimized GeoTIFFs. CI checks sample outputs with `fiboa validate` and `rio cogeo validate`, so they open in QGIS, lonboard, GDAL, and the fiboa tools.
+`ftw imagery search "Ames, Iowa" --year 2024` shows the two scenes `imagery download` would use, each with `id`, `date`, `cloud_cover`, `href` (its STAC item), `host`, `target_date` (the crop calendar date searched around), `aoi_nodata` (the percent of the area outside the scene), and `window` (`early` for planting or `late` for harvest).
+
+`ftw models list` shows the models, with `name`, `title`, `description`, `version`, `license`, `url`, `sha256`, `windows`, `default` (the one `detect` and `predict` use when you don't pass `--model`), `normalization`, `resize_factor`, and `cached`. They download once to `~/.cache/ftw-cli` (or `$FTW_CACHE_DIR`). The imagery and the field and boundary probabilities are Cloud Optimized GeoTIFFs. CI checks sample outputs with `fiboa validate` and `rio cogeo validate`, so they open in QGIS, lonboard, GDAL, and the fiboa tools.
 
 ## Compare field sets
 
@@ -68,7 +70,7 @@ ftw polygonize scores.tif --out fields.parquet
 ftw compare reference.parquet detected.gpkg --out matches.parquet
 ```
 
-`ftw compare` matches each field in the second file to at most one field in the first by intersection over union (IoU at least 0.5 by default, `--iou` to change it), measured in the UTM zone of the reference. It reports precision, recall, F1, the mean IoU of the matches, the share of reference area that is matched, and how many predicted fields merge several reference fields or split one. The files can be in any of the formats above and any CRS. `--out` writes the second file's fields with `match_iou` and `matched_id`. Detecting Ames, Iowa for 2024 with `prue-ccby-b5` and comparing it with the 2nd Edition for the same year matches 273 of its 578 fields (precision 0.42, recall 0.47, mean IoU 0.75).
+`ftw compare` matches each field in the second file to at most one field in the first by intersection over union (IoU at least 0.5 by default, `--iou` to change it), measured in the UTM zone of the reference. It reports precision, recall, F1, the mean IoU of the matches, the share of reference area that is matched, and how many predicted fields merge several reference fields or split one. The files can be in any of the formats above and any CRS. `--out` writes the second file's fields with `match_iou` and `matched_id`, and the output's `path` and `written` give the file and its field count; they are `null` without `--out`. Detecting Ames, Iowa for 2024 with `prue-ccby-b5` and comparing it with the 2nd Edition for the same year matches 273 of its 578 fields (precision 0.42, recall 0.47, mean IoU 0.75).
 
 ## Field statistics from rasters
 
@@ -77,6 +79,26 @@ ftw stats fields.parquet --raster ndvi.tif --raster dem.tif --out fields_stats.g
 ```
 
 `ftw stats` adds each field's mean, standard deviation, minimum, maximum, and pixel count from every band of each raster, in any CRS. Columns are named `{band}_{stat}` after the band's description (`B04_2024_03_19_mean`), or `{raster}_b{n}_{stat}` when a band has none. `--bands 1,2` picks bands. [exactextract](https://github.com/isciences/exactextract) weights each pixel by the share of it inside the field, so a field smaller than a pixel still gets values and `count` is the covered pixel area, not a whole number. A multi-part field is measured and written as its largest polygon. It needs the `stats` extra.
+
+## Use as a library
+
+```python
+from pathlib import Path
+
+import ftw_cli
+
+for model in ftw_cli.list_models():
+    print(model.name, model.title, model.cached)
+
+result = ftw_cli.detect(
+    ftw_cli.BBox(-93.63, 42.0, -93.62, 42.01),
+    Path("fields.gpkg"),
+    year=2024,
+)
+print(result.fields, result.scenes)
+```
+
+The public API is `ftw_cli.__all__`. Files go to paths you choose. Results are frozen records with `to_dict()`, except that `download_model` returns the weights' `Path` and `season_dates` returns a pair of dates. Expected failures raise `ftw_cli.FtwError` subclasses, progress arrives through `on_progress`, and the package ships `py.typed`. The base install covers `list_models`, `download_model`, and `compare`; imagery and inference need their extras.
 
 ## For scripts and agents
 

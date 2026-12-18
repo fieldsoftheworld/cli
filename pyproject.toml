@@ -35,7 +35,7 @@ optional-dependencies.inference = [
   "onnxruntime>=1.20",
 ]
 optional-dependencies.stats = [ "exactextract>=0.3", "rasterio>=1.4" ]
-scripts.ftw = "ftw_cli.cli:run"
+scripts.ftw = "ftw_cli.cli.main:run"
 
 [dependency-groups]
 dev = [
@@ -43,7 +43,7 @@ dev = [
   "pytest>=9",
   "pytest-cov>=7",
   "ruff>=0.17",
-  "ty>=0.0.92",
+  "ty>=1.5",
 ]
 
 [tool.hatch]
@@ -56,8 +56,18 @@ sources.ftw-cli = { workspace = true }
 [tool.ruff]
 fix = true
 lint.extend-select = [ "B", "I", "UP" ]
+# Annotations that need deferring use `from __future__ import annotations`, never quotes.
+# Python 3.14 defers them natively, so drop the import once requires-python reaches 3.14.
+lint.future-annotations = true
 
 [tool.pytest]
 ini_options.addopts = '-m "not integration"'
-ini_options.markers = [ "integration: needs network access to Source Coop" ]
+ini_options.markers = [ "integration: needs network access (Source Coop and the STAC APIs)" ]
 ini_options.testpaths = [ "tests" ]
+
+[tool.ty]
+# Compiled modules that ship without type information.
+analysis.allowed-unresolved-imports = [
+  "onnxruntime.capi.onnxruntime_pybind11_state",
+  "rasterio.shutil",
+]

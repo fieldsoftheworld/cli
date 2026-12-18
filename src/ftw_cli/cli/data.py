@@ -1,13 +1,17 @@
-"""``ftw data`` and ``ftw view``: the FTW Global Data 2nd Edition, read in place."""
+"""The ``ftw data`` and ``ftw view`` commands.
 
-from dataclasses import asdict
+They read the FTW Global Data 2nd Edition where it is hosted, without downloading
+whole files.
+"""
+
 from pathlib import Path
 from typing import Annotated
 
-from cyclopts import App, Parameter
+from cyclopts import App, Parameter, validators
 
-from ftw_cli import ftw2e, match, output, vectors
-from ftw_cli.cli_args import (
+from ftw_cli import ftw2e, vectors
+from ftw_cli.cli import output
+from ftw_cli.cli.args import (
     AreaArg,
     CrsArg,
     FieldsOut,
@@ -18,11 +22,18 @@ from ftw_cli.cli_args import (
     YearsArg,
     parse_area,
 )
-from ftw_cli.filters import Filters
-from ftw_cli.progress import bar, spinner
+from ftw_cli.cli.bars import bar, spinner
+from ftw_cli.vectors import Filters
 
 data = App(name="data", help="Query the FTW Global Data 2nd Edition.")
-IouArg = Annotated[float, Parameter(help="Minimum IoU for two fields to match.")]
+IouArg = Annotated[
+    float,
+    Parameter(
+        validator=validators.Number(gt=0, lte=1),
+        help="Minimum IoU for two fields to match, above 0 and at most 1.",
+    ),
+]
+AT_LEAST_ONE = validators.Number(gte=1)
 
 
 @data.command
@@ -38,7 +49,8 @@ def query(
     year: YearsArg = None,
     out: FieldsOut | None = None,
     limit: Annotated[
-        int | None, Parameter(help="Write at most this many fields.")
+        int | None,
+        Parameter(validator=AT_LEAST_ONE, help="Write at most this many fields."),
     ] = None,
     crs: CrsArg = "4326",
     min_area: MinArea = None,
@@ -55,15 +67,14 @@ def query(
     """Summarize the fields in AREA per year, or write them with --out."""
     box = parse_area(area)
     filters = Filters(min_area, max_area, min_score)
-    con = vectors.connect()
-    years = ftw2e.parse_years(year, ftw2e.years(con))
+    years = ftw2e.parse_years(year, ftw2e.years(vectors.connect()))
     label = f"{years[0]}" if len(years) == 1 else f"{years[0]}-{years[-1]}"
     if out:
         with spinner(f"Writing FTW {label} fields to {out}"):
-            output.emit(ftw2e.export(con, box, years, out, limit, crs, filters))
+            output.emit(ftw2e.query(box, years, out, limit, crs, filters))
         return
     with bar(f"Reading FTW {label} fields") as progress:
-        rows = ftw2e.summaries(box, years, progress, filters, stats)
+        rows = ftw2e.query(box, years, filters=filters, stats=stats, progress=progress)
     if len(rows) == 1:
         output.emit(rows[0], title=f"FTW {label} fields")
         return
@@ -95,16 +106,12 @@ def diff(
     ] = None,
 ):
     """Count fields kept, changed, split, merged, new, and lost between two years."""
+    # Check the suffix before geocoding, so a bad one fails without a network request.
     if out:
         vectors.check(out)
     box = parse_area(area)
-    con = vectors.connect()
     with spinner(f"Matching FTW {start} and {end} fields"):
-        match.load(con, "a", *ftw2e.select(con, box, start))
-        match.load(con, "b", *ftw2e.select(con, box, end))
-        match.project(con, "a", "b")
-        rows = [asdict(c) for c in match.changes(con, iou)]
-        written = match.write_changes(con, out, start, end) if out else None
+        rows, written = ftw2e.diff(box, start, end, iou, out)
     output.emit(rows, title=f"FTW fields, {start} to {end}")
     if out:
         output.stderr.print(f"[dim]wrote {written:,} fields to {out}[/dim]")
@@ -115,9 +122,15 @@ def view(
     *,
     out: Annotated[Path, Parameter(help="PNG to write.")],
     year: YearArg = None,
-    width: Annotated[int, Parameter(help="Image width, px.")] = 1200,
+    width: Annotated[
+        int, Parameter(validator=AT_LEAST_ONE, help="Image width, px.")
+    ] = 1200,
     limit: Annotated[
-        int, Parameter(help="Draw at most this many fields, largest first.")
+        int,
+        Parameter(
+            validator=AT_LEAST_ONE,
+            help="Draw at most this many fields, largest first.",
+        ),
     ] = 50_000,
     min_area: MinArea = None,
     max_area: MaxArea = None,
@@ -127,10 +140,8 @@ def view(
     from ftw_cli import render
 
     box = parse_area(area)
-    con = vectors.connect()
-    year = year or ftw2e.years(con)[-1]
+    year = year or ftw2e.years(vectors.connect())[-1]
     filters = Filters(min_area, max_area, min_score)
     with spinner(f"Drawing FTW {year} fields"):
-        fields = ftw2e.fields(con, box, year, limit, filters)
-        render.render(fields, box, width).save(out)
-    output.emit({"path": str(out), "fields": len(fields), "year": year})
+        result = render.view(box, out, year, width, limit, filters)
+    output.emit(result)

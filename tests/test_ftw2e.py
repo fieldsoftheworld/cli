@@ -4,7 +4,7 @@ import duckdb
 import pyarrow.parquet as pq
 import pytest
 
-from ftw_cli import ftw2e, vectors
+from ftw_cli import RemoteError, ValidationError, ftw2e, vectors
 from ftw_cli.areas import BBox
 
 IOWA = BBox(-93.70, 41.95, -93.60, 42.05)
@@ -51,8 +51,20 @@ def test_parse_years(spec, years):
     "spec", ["2016", "2024..2026", "2024..2019", "24", "2019-2021"]
 )
 def test_parse_years_rejects(spec):
-    with pytest.raises(ValueError, match="year|published"):
+    with pytest.raises(ValidationError, match="year|published") as caught:
         ftw2e.parse_years(spec, PUBLISHED)
+    assert caught.value.param == "year"
+
+
+@pytest.mark.parametrize("suffix", vectors.FORMATS)
+def test_an_export_whose_source_fails_is_a_remote_error(tmp_path, monkeypatch, suffix):
+    # The source fails while the output is being written, so it must not be blamed
+    # on the output.
+    missing = str(tmp_path / "missing.parquet")
+    monkeypatch.setattr(ftw2e, "hrefs", lambda con, bbox, year: [missing])
+    monkeypatch.setattr(ftw2e.fiboa, "read_collection", lambda con, href: {})
+    with pytest.raises(RemoteError):
+        ftw2e.query(IOWA, [2025], tmp_path / f"fields{suffix}")
 
 
 def test_collection_merges_years_and_moves_what_differs_to_columns():

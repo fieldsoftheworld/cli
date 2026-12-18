@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from ftw_cli import output
+from ftw_cli.cli import output
 
 
 def test_trend_draws_a_sparkline_with_the_change(capsys):

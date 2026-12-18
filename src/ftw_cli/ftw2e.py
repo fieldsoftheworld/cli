@@ -1,23 +1,46 @@
 """FTW Global Data 2nd Edition on Source Coop, queried in place with DuckDB."""
 
+import functools
 import json
 import re
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
-from ftw_cli import fiboa, vectors
-from ftw_cli.areas import BBox
-from ftw_cli.filters import NO_FILTERS, Filters
-from ftw_cli.progress import Progress
+from ftw_cli import fiboa, match, vectors
+from ftw_cli.areas import BBox, envelope, overlaps
+from ftw_cli.errors import NotFoundError, RemoteError, ValidationError
+from ftw_cli.vectors import NO_FILTERS, Filters
 
 BASE_URL = "https://data.source.coop/ftw/global-data-2e"
 VECTOR_INDEX = f"{BASE_URL}/index/vector.parquet"
 YEARS = re.compile(r"^\d{4}(\.\.\d{4}|(,\d{4})*)$")
 
 
+def _remote[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """Raise ``RemoteError`` when DuckDB can't read the 2nd Edition.
+
+    Every file these functions read is remote, so any I/O error while reading is the
+    host's or the network's. Errors in our own SQL are not I/O errors and pass through.
+    """
+
+    @functools.wraps(function)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return function(*args, **kwargs)
+        except duckdb.IOException as e:
+            raise RemoteError(
+                f"can't read the FTW 2nd Edition: {e}", url=BASE_URL
+            ) from e
+
+    return wrapper
+
+
+@_remote
 def info(con: duckdb.DuckDBPyConnection) -> list[dict]:
     """Per-year totals from the vector index."""
     return _records(
@@ -25,20 +48,21 @@ def info(con: duckdb.DuckDBPyConnection) -> list[dict]:
             f"""
             select year, count(*) as files, sum(n_parcels) as parcels,
                    round(sum(area_km2)) as area_km2, round(sum(size_bytes) / 1e9, 1) as size_gb
-            from '{VECTOR_INDEX}' group by year order by year
+            from {vectors.quote(VECTOR_INDEX)} group by year order by year
             """
         )
     )
 
 
+@_remote
 def years(con: duckdb.DuckDBPyConnection) -> list[int]:
-    query = f"select distinct year from '{VECTOR_INDEX}' order by year"
+    query = f"select distinct year from {vectors.quote(VECTOR_INDEX)} order by year"
     return [y for (y,) in con.execute(query).fetchall()]
 
 
 def hrefs(con: duckdb.DuckDBPyConnection, bbox: BBox, year: int) -> list[str]:
     """The partition files a query over ``bbox`` and ``year`` reads."""
-    query = f"select href from '{VECTOR_INDEX}' where year = ? and {bbox.overlaps()}"
+    query = f"select href from {vectors.quote(VECTOR_INDEX)} where year = ? and {overlaps(bbox)}"
     return [h for (h,) in con.execute(query, [year]).fetchall()]
 
 
@@ -65,7 +89,12 @@ def summarize(
     filters: Filters = NO_FILTERS,
     stats: bool = False,
 ) -> dict:
-    """Count, area, and mean score of the fields in ``bbox``; ``stats`` adds ``size_stats``."""
+    """Count, area, and mean score of the fields in ``bbox``.
+
+    Returns a dict with ``year``, ``fields``, ``area_ha``, and ``mean_score``. With
+    ``stats``, the quantiles and size-class counts and areas from ``size_stats`` are
+    added to it.
+    """
     files = hrefs(con, bbox, year)
     row = (0, 0, None)
     if files:
@@ -115,8 +144,11 @@ def parse_years(spec: str | None, published: list[int]) -> list[int]:
     if spec == "all":
         return published
     if not YEARS.match(spec):
-        raise ValueError(
-            f"year must be 2024, 2019..2024, 2018,2021, or all, not {spec!r}"
+        raise ValidationError(
+            f"year must be 2024, 2019..2024, 2018,2021, or all, not {spec!r}",
+            param="year",
+            expected="2024, 2019..2024, 2018,2021, or all",
+            actual=spec,
         )
     if ".." in spec:
         start, end = (int(y) for y in spec.split(".."))
@@ -126,8 +158,11 @@ def parse_years(spec: str | None, published: list[int]) -> list[int]:
     unpublished = sorted(set(chosen) - set(published))
     if not chosen or unpublished:
         span = f"{published[0]}..{published[-1]}"
-        raise ValueError(
-            f"no FTW data for {unpublished or spec}; published years are {span}"
+        raise ValidationError(
+            f"no FTW data for {unpublished or spec}; published years are {span}",
+            param="year",
+            expected=span,
+            actual=spec,
         )
     return sorted(set(chosen))
 
@@ -135,7 +170,7 @@ def parse_years(spec: str | None, published: list[int]) -> list[int]:
 def summaries(
     bbox: BBox,
     years: list[int],
-    progress: Progress | None = None,
+    progress: Callable[[int, int | None], None] | None = None,
     filters: Filters = NO_FILTERS,
     stats: bool = False,
 ) -> list[dict]:
@@ -151,6 +186,47 @@ def summaries(
     return [f.result() for f in futures]
 
 
+@_remote
+def query(
+    bbox: BBox,
+    years: list[int],
+    out: Path | None = None,
+    limit: int | None = None,
+    crs: str = "4326",
+    filters: Filters = NO_FILTERS,
+    stats: bool = False,
+    progress: Callable[[int, int | None], None] | None = None,
+) -> list[dict] | dict:
+    """A summary per year of the fields in ``bbox``, as ``summaries`` gives.
+
+    With ``out``, writes the fields there instead and returns what ``export`` does;
+    ``limit`` and ``crs`` apply only then, ``stats`` and ``progress`` only without it.
+    """
+    if out:
+        return export(vectors.connect(), bbox, years, out, limit, crs, filters)
+    return summaries(bbox, years, progress, filters, stats)
+
+
+@_remote
+def diff(
+    bbox: BBox, start: int, end: int, iou: float = 0.5, out: Path | None = None
+) -> tuple[list[dict], int | None]:
+    """Fields kept, changed, split, merged, new, and lost from ``start`` to ``end``.
+
+    Returns a row per kind of change, as ``match.changes`` labels them, and with ``out``
+    the count of fields written there by ``match.write_changes``.
+    """
+    if out:
+        vectors.check(out)
+    con = vectors.connect()
+    match.load(con, "a", *select(con, bbox, start))
+    match.load(con, "b", *select(con, bbox, end))
+    match.project(con, "a", "b")
+    rows = [asdict(c) for c in match.changes(con, iou)]
+    return rows, match.write_changes(con, out, start, end) if out else None
+
+
+@_remote
 def fields(
     con: duckdb.DuckDBPyConnection,
     bbox: BBox,
@@ -190,12 +266,15 @@ def export(
     The format follows the suffix. ``.parquet`` keeps the 2nd Edition's fiboa collection
     metadata; with several years, each row's ``collection`` says which year's it is.
     ``crs`` is an EPSG code, or ``utm`` for the UTM zone at the center of ``bbox``.
+
+    Returns a dict with ``path``, the number of ``fields`` written, the ``years``
+    included, and the target ``crs``.
     """
     vectors.check(out)
     target = vectors.crs(crs, utm=vectors.utm_zone(*bbox.center))
     files = {year: hrefs(con, bbox, year) for year in years}
     if not any(files.values()):
-        raise LookupError(f"no FTW fields for {years} intersect {bbox}")
+        raise NotFoundError(f"no FTW fields for {years} intersect {bbox}")
     files = {year: hrefs_ for year, hrefs_ in files.items() if hrefs_}
     metas = {
         year: fiboa.read_collection(con, hrefs_[0]) or {}
@@ -210,8 +289,8 @@ def export(
         selects.append(
             f"""
             select * exclude (bbox, zone)
-                     replace (ST_Transform(geometry, 'EPSG:4326', '{target}') as geometry),
-                   {year}::USMALLINT as year{extra}
+                     replace (ST_Transform(geometry, 'EPSG:4326', {vectors.quote(target)}) as geometry),
+                   {int(year)}::USMALLINT as year{extra}
             from read_parquet(?) where {_in_bbox(bbox)} and {filters.sql()}
             """
         )
@@ -251,14 +330,14 @@ def select(con: duckdb.DuckDBPyConnection, bbox: BBox, year: int) -> tuple[str, 
     """SQL for the fields in ``bbox`` in ``year``, and its parameters."""
     files = hrefs(con, bbox, year)
     if not files:
-        raise LookupError(f"no FTW {year} fields intersect {bbox}")
+        raise NotFoundError(f"no FTW {year} fields intersect {bbox}")
     query = f"select * exclude (bbox, zone) from read_parquet(?) where {_in_bbox(bbox)}"
     return query, [files]
 
 
 def _in_bbox(bbox: BBox) -> str:
     # The bbox struct lets Parquet skip row groups; ST_Intersects drops bbox-only hits.
-    return f"{bbox.overlaps('bbox.')} and ST_Intersects(geometry, {bbox.envelope()})"
+    return f"{overlaps(bbox, 'bbox.')} and ST_Intersects(geometry, {envelope(bbox)})"
 
 
 def _records(rel: duckdb.DuckDBPyConnection) -> list[dict]:

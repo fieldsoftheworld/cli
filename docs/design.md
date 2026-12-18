@@ -4,27 +4,28 @@ ftw-baselines trains and evaluates the FTW models. ftw-cli is for using them: qu
 
 ## Principles
 
-- Every feature is a plain function in `ftw_cli` that returns data, and the command line is a thin layer over them.
+- The library is the product. `ftw_cli` exports a flat, typed API, listed in its `__all__`: functions, frozen result types with `to_dict()`, enums, and one `FtwError` hierarchy. Functions write files to paths the caller chooses and report progress through an `on_progress` callback. The `ftw` command is a thin layer over them that reads arguments, calls the library, and prints the result.
 - ftw-cli writes standard files and leaves interactive viewing to tools built for it, such as QGIS and lonboard. Rasters are Cloud Optimized GeoTIFFs (DEFLATE with a predictor, 512 px tiles, averaged overviews). Vector Parquet is fiboa 0.3 GeoParquet: GeoParquet 1.1 with a bbox covering column, Vecorel collection metadata, fiboa's column nullability, and rows sorted along a Hilbert curve. `fiboa.py` streams DuckDB's Arrow batches through pyarrow, because DuckDB's own Parquet writer infers nullability that fiboa fixes. COG bands carry their min/max/mean/stddev/valid-percent statistics inside the file, as the [Portolan](https://portolan-sdi.org) formats spec requires. A CI job checks sample outputs with `fiboa validate`, `rio cogeo validate --strict`, and rashid's Portolan data rules. ftw-cli follows the Portolan formats but doesn't depend on portolan-cli, which pins DuckDB below 1.5.5.
 - Data is read where it lives. DuckDB reads the 2nd Edition's small file index, then only the row groups that overlap the request. A 10 km box in Iowa reads one 2.3 GB file in about 3 seconds.
 - Output is a table in a terminal and JSON when piped or with `--json`. Errors go to stderr with a non-zero exit, and nothing prompts without a terminal.
 - Commands are noun-verb like GDAL's (`ftw data query`, `ftw imagery download`), take an area as a place name, `xmin,ymin,xmax,ymax`, or a polygon file, and pick the output format from the file suffix. Place names go through Nominatim with a User-Agent and a local cache, as its usage policy asks. A polygon file is read with DuckDB, reprojected to EPSG:4326 from the CRS it declares, and unioned. `areas.BBox` carries the polygon as WKT, so queries keep the bbox predicate for row-group pruning and then test intersection with the polygon, and `detect` downloads imagery for the bbox and keeps the fields that touch the polygon.
-- Progress bars go to stderr, only in a terminal. Library functions take an optional `progress(done, total)` callback and draw nothing themselves.
+- Progress bars go to stderr, only in a terminal. Library functions take an optional `on_progress` callback that gets `ProgressEvent`s, and draw nothing themselves.
 
 ## Install
 
 | Install | Adds | For |
 |---|---|---|
 | `ftw-cli` | cyclopts, rich, duckdb, pyarrow, pillow | querying, exporting, and drawing field boundaries |
-| `ftw-cli[imagery]` | rasterio, pystac-client | crop-calendar scene selection and Sentinel-2 download |
-| `ftw-cli[inference]` | the above plus onnxruntime | running FTW models |
-| `ftw-cli[stats]` | rasterio, exactextract | per-field raster statistics |
+| `ftw-cli[imagery]` | planetary-computer, pystac-client, rasterio | crop-calendar scene selection and Sentinel-2 download |
+| `ftw-cli[inference]` | the imagery extra plus ftw-fbp, onnxruntime | running FTW models and polygonizing them |
+| `ftw-cli[stats]` | exactextract, rasterio | per-field raster statistics |
 
 ## Code
 
-- `cli.py` wires the app; `cli_data.py` (`data`, `view`), `cli_detect.py` (`detect`, `predict`, `polygonize`, `imagery`, `models`), and `cli_fields.py` (`compare`, `stats`) hold the commands, and `cli_args.py` the arguments they share. Commands parse arguments and show progress; the work is in the library modules.
-- `areas.py`: `BBox`, polygon files, and geocoding. `vectors.py`: the DuckDB connection, reading any vector file, and writing every output format through `fiboa.py`. `cog.py` writes rasters.
-- `ftw2e.py` reads the 2nd Edition. `imagery.py` picks and downloads scenes, and `inference.py` runs the PRUE models and splits their probabilities into fields. `match.py` matches field sets; `zonal.py` adds raster statistics.
+- The `cli/` package is the `ftw` command. Only it imports rich and cyclopts. A command reads its arguments, calls the library, and prints the result. The real work is in the library.
+- Code that only makes sense for a person at the command line also lives in `cli/`. `ftw doctor` is one example: it prints a checklist for bug reports, and programs get the same facts from the library's errors. Geocoding is the other. A place name can match the wrong place, and the CLI makes that safe by printing the match for the user to check. A program would get no such check, so Python users pass their own `BBox` instead.
+- `areas.py` holds `BBox` and reads polygon files. `vectors.py` reads and writes field files in every format, and holds the `Filters` that every field query uses. `fiboa.py` writes the GeoParquet for it, and `cog.py` writes rasters.
+- `ftw2e.py` reads the 2nd Edition. `imagery.py` picks and downloads scenes, `inference.py` runs the PRUE models and splits their probabilities into fields, and `pipeline.py` composes them into `detect`. `match.py` matches field sets and provides `compare`; `zonal.py` adds raster statistics. `extras.py` guards optional extras and raises `InstallError` before work starts; `errors.py`, `progress.py` and `records.py` hold the shared error, progress and result-card contracts.
 
 ## Commands
 
@@ -50,12 +51,11 @@ Planned:
 - `ftw catalog list|query`: the harmonized field data on Source Coop, 69 national collections with crop types.
 - `ftw join catalog --fields f.parquet --collection nl`: match fields to harmonized parcels by IoU and carry their attributes over.
 - `ftw join sql "..."`: DuckDB SQL with the datasets registered as views.
-- FTP (PlanetScope), which needs its own imagery command.
 - `ftw view --web`: a local MapLibre page over the 2nd Edition PMTiles and local files.
 
 ## Models
 
-The CLI supports the recent models only: PRUE (FTW v3 and the v3.1 CC-BY variants), and FTP. The v1 and v2 models and DelineateAnything stay in ftw-baselines. The CLI reads single-file ONNX models from Hugging Face under `fieldsoftheworld`, with URLs pinned to a commit: FTP B3/B7 and the PRUE CC-BY B3/B5/B7 (`ftw-prue-ccby`, commit `ffe4452`). The v3 PRUE models without the CC-BY restriction are still checkpoints on GitHub releases and need the same export. Those exports match torch's predicted class on every pixel of the test image (logits within 3e-4), and onnxruntime runs a 256x512 tile in under 0.1 s on CPU.
+The library ships the PRUE CC-BY models only: `prue-ccby-b3` (Fast), `prue-ccby-b5` (Standard, the default), and `prue-ccby-b7` (Accurate). All three are PRUE 3.1 models with 3 classes and two windows. Their input is 8 bands, RGBN from two Sentinel-2 scenes, and `predict` keeps the field and boundary probabilities from `softmax[:, 1:]`. The weights are single-file ONNX models from Hugging Face under `fieldsoftheworld` (`ftw-prue-ccby`). Their URLs are pinned to commit `ffe4452`, and each download is checked against its sha256. `ftw models list` and `ftw_cli.list_models()` show them. The v1 and v2 models, FTP, and DelineateAnything stay in ftw-baselines. The FTW v2 FULL weights are left out because their training data is non-commercial or GPL. On CPU, onnxruntime runs a 256x512 tile in under 0.1 s.
 
 ### Parity with ftw-baselines
 

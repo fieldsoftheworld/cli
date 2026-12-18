@@ -8,8 +8,10 @@ from importlib.metadata import version
 
 import duckdb
 
-from ftw_cli import USER_AGENT, __version__, areas, ftw2e, models, vectors
-from ftw_cli.cli_args import missing
+from ftw_cli import __version__, ftw2e, models, vectors
+from ftw_cli.areas import USER_AGENT
+from ftw_cli.cli import geocode
+from ftw_cli.extras import missing
 
 
 class Missing(Exception):
@@ -52,7 +54,7 @@ def stats() -> str:
 def cache() -> str:
     root = models.cache_dir()
     size = sum(f.stat().st_size for f in root.rglob("*") if f.is_file())
-    cached = [name for name in models.MODELS if models.cached(name)]
+    cached = [m.name for m in models.list_models() if m.cached]
     return f"{root}, {size / 1e6:,.0f} MB, models: {', '.join(cached) or 'none'}"
 
 
@@ -67,8 +69,8 @@ CHECKS: dict[str, Callable[[], str]] = {
     "Planetary Computer": lambda: _reach(
         "https://planetarycomputer.microsoft.com/api/stac/v1"
     ),
-    "Hugging Face": lambda: _reach(models.MODELS[models.DEFAULT_MODEL].url),
-    "Nominatim": lambda: _reach(areas.SEARCH_URL.replace("/search", "/status")),
+    "Hugging Face": lambda: _reach(models.MODELS[models.default_model()].url),
+    "Nominatim": lambda: _reach(geocode.SEARCH_URL.replace("/search", "/status")),
 }
 
 

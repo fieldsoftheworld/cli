@@ -1,14 +1,17 @@
-"""``ftw compare`` and ``ftw stats``: work on field files you already have."""
+"""The ``ftw compare`` and ``ftw stats`` commands.
 
-from dataclasses import asdict
+Both work on field files you already have.
+"""
+
 from pathlib import Path
 from typing import Annotated
 
 from cyclopts import Parameter, validators
 
-from ftw_cli import match, output, vectors
-from ftw_cli.cli_args import FieldsFile, FieldsOut, require
-from ftw_cli.progress import spinner
+from ftw_cli import ValidationError, match
+from ftw_cli.cli import output
+from ftw_cli.cli.args import FieldsFile, FieldsOut
+from ftw_cli.cli.bars import progress, spinner
 
 
 def compare(
@@ -25,17 +28,11 @@ def compare(
 
     Fields match one to one by IoU, measured in the UTM zone at REFERENCE's center.
     """
-    if out:
-        vectors.check(out)
-    con = vectors.connect()
-    with spinner("Matching fields"):
-        match.load(con, "a", f"select * from {vectors.source(reference)}")
-        match.load(con, "b", f"select * from {vectors.source(prediction)}")
-        match.project(con, "a", "b")
-        result = asdict(match.compare(con, iou))
-        if out:
-            result |= {"path": str(out), "written": match.write_prediction(con, out)}
-    output.emit(result, title="Comparison")
+    with progress() as on_progress:
+        result = match.compare(
+            reference, prediction, iou=iou, out=out, on_progress=on_progress
+        )
+    output.emit(result.to_dict(), title="Comparison")
 
 
 def stats(
@@ -57,9 +54,16 @@ def stats(
 
     Pixels are weighted by the share of them inside the field (exactextract).
     """
-    require("stats")
     from ftw_cli import zonal
 
-    chosen = [int(b) for b in bands.split(",")] if bands else None
+    try:
+        chosen = [int(b) for b in bands.split(",")] if bands else None
+    except ValueError as e:
+        raise ValidationError(
+            f"bands must be numbers such as 1,2, not {bands!r}",
+            param="bands",
+            expected="1,2",
+            actual=bands,
+        ) from e
     with spinner("Summarizing rasters per field"):
         output.emit(zonal.add(fields, raster, out, chosen))

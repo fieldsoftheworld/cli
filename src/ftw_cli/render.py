@@ -2,10 +2,14 @@
 
 import math
 from itertools import pairwise
+from pathlib import Path
 
 from PIL import Image, ImageDraw
 
+from ftw_cli import ftw2e, vectors
 from ftw_cli.areas import BBox
+from ftw_cli.errors import OutputError, ValidationError
+from ftw_cli.vectors import NO_FILTERS, Filters
 
 BACKGROUND = (0, 56, 56)  # a shade darker than FTW Cyprus
 OUTLINE = (0, 71, 71)  # Cyprus
@@ -50,3 +54,37 @@ def render(fields: list[dict], bbox: BBox, width: int = 800) -> Image.Image:
                 to_px(hole), fill=BACKGROUND, outline=OUTLINE, width=SUPERSAMPLE
             )
     return image.resize((w // SUPERSAMPLE, h // SUPERSAMPLE), Image.Resampling.LANCZOS)
+
+
+def view(
+    bbox: BBox,
+    out: Path,
+    year: int,
+    width: int = 1200,
+    limit: int = 50_000,
+    filters: Filters = NO_FILTERS,
+) -> dict:
+    """Draw the 2nd Edition's fields in ``bbox`` for ``year`` to the PNG ``out``.
+
+    At most ``limit`` fields are drawn, largest first. Any image format Pillow writes
+    works too, by suffix. Returns a dict with ``path``, the number of ``fields``
+    drawn, and ``year``.
+
+    Raises ``ValidationError`` for a suffix Pillow can't write, before reading any
+    fields, and ``OutputError`` if ``out`` can't be written.
+    """
+    known = Image.registered_extensions()
+    if out.suffix.lower() not in known:
+        raise ValidationError(
+            f"unsupported image format {out.suffix!r}; use .png",
+            param="out",
+            expected=".png",
+            actual=out.suffix,
+        )
+    fields = ftw2e.fields(vectors.connect(), bbox, year, limit, filters)
+    image = render(fields, bbox, width)
+    try:
+        image.save(out)
+    except OSError as e:
+        raise OutputError(f"can't write {out}: {e}", path=out) from e
+    return {"path": str(out), "fields": len(fields), "year": year}

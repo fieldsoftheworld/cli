@@ -1,11 +1,15 @@
 """Write rasters as Cloud Optimized GeoTIFFs."""
 
+from __future__ import annotations
+
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import numpy as np
-import rasterio
-from rasterio.shutil import copy as copy_dataset  # ty: ignore[unresolved-import]
+from ftw_cli.files import replacing
+
+if TYPE_CHECKING:
+    import numpy as np
 
 PROFILE_KEYS = ("crs", "transform", "width", "height", "nodata")
 
@@ -21,10 +25,13 @@ def write(
 
     GDAL's COG driver only copies a dataset, so this writes a GeoTIFF to a temporary
     directory beside ``out`` first, on disk so a large tile isn't held in memory twice.
+    The COG is also built beside ``out``. It replaces ``out`` only once it's complete.
     """
-    out.parent.mkdir(parents=True, exist_ok=True)
+    import rasterio
+    from rasterio.shutil import copy as copy_dataset
+
     base = {k: v for k, v in profile.items() if k in PROFILE_KEYS}
-    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+    with replacing(out) as final, tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         staged = Path(tmp) / out.name
         with rasterio.open(
             staged, "w", driver="GTiff", count=data.shape[0], dtype=data.dtype, **base
@@ -36,7 +43,7 @@ def write(
         with rasterio.open(staged) as src:
             copy_dataset(
                 src,
-                out,
+                final,
                 driver="COG",
                 compress="DEFLATE",
                 predictor=2,

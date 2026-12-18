@@ -1,45 +1,48 @@
-"""Progress on stderr at a terminal; nothing for pipes and agents.
+"""Progress events that library calls send to an ``on_progress`` callback.
 
-Library functions take an optional ``Progress`` callback, ``progress(done, total)``.
+Events are emitted synchronously from the calling thread. An exception raised by the
+callback propagates out of the call.
 """
 
-from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
 
-from rich import progress as rp
-
-from ftw_cli import output
-
-Progress = Callable[[int, int | None], None]
+from ftw_cli.records import Record
 
 
-@contextmanager
-def bar(description: str, unit: str = "items") -> Generator[Progress]:
-    """``unit`` is ``items`` (bar and count), ``bytes`` (bar, size, speed), or ``none``."""
-    if not output.stderr.is_terminal:
-        yield lambda done, total: None
-        return
-    counts = {
-        "items": [rp.MofNCompleteColumn()],
-        "bytes": [rp.DownloadColumn(), rp.TransferSpeedColumn()],
-    }.get(unit)
-    columns: list[rp.ProgressColumn] = [
-        rp.SpinnerColumn("dots", style="#C0D85B"),
-        rp.TextColumn("{task.description}"),
-    ]
-    if counts:
-        columns += [
-            rp.BarColumn(complete_style="#22A070", finished_style="#C0D85B"),
-            *counts,
-        ]
-    with rp.Progress(
-        *columns, rp.TimeElapsedColumn(), console=output.stderr, transient=True
-    ) as live:
-        task = live.add_task(description, total=None)
-        yield lambda done, total: live.update(task, completed=done, total=total)
+class Stage(StrEnum):
+    """The library function doing the work; values are the function names."""
+
+    FIND_SCENES = "find_scenes"
+    SEARCH_SCENE = "search_scene"
+    SEASON_DATES = "season_dates"
+    DOWNLOAD_MODEL = "download_model"
+    DOWNLOAD_SCENES = "download_scenes"
+    PREDICT = "predict"
+    POLYGONIZE = "polygonize"
+    COMPARE = "compare"
 
 
-@contextmanager
-def spinner(description: str) -> Generator[None]:
-    with bar(description, unit="none"):
-        yield
+class Unit(StrEnum):
+    ITEMS = "items"
+    BYTES = "bytes"
+
+
+@dataclass(frozen=True)
+class ProgressEvent(Record):
+    """``done`` of ``total`` units of ``stage``; ``total`` is None when unknown."""
+
+    stage: Stage
+    done: int
+    total: int | None
+    unit: Unit
+
+
+OnProgress = Callable[[ProgressEvent], None]
+
+
+def started(on_progress: OnProgress | None, stage: Stage) -> None:
+    """Tell ``on_progress``, if any, that ``stage`` began: no count, total unknown."""
+    if on_progress:
+        on_progress(ProgressEvent(stage, 0, None, Unit.ITEMS))

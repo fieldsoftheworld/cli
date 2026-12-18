@@ -1,4 +1,6 @@
-from ftw_cli import doctor
+import sys
+
+from ftw_cli.cli import doctor
 
 
 def test_checks_report_ok_missing_and_failed(monkeypatch):
@@ -15,3 +17,16 @@ def test_checks_report_ok_missing_and_failed(monkeypatch):
     assert rows["fine"] == {"check": "fine", "status": "ok", "detail": "1.0"}
     assert rows["extra"]["status"] == "missing"
     assert rows["bug"]["status"] == "failed"
+
+
+def test_a_missing_extra_names_its_packages_and_install_command(monkeypatch):
+    for package in ("rasterio", "exactextract"):
+        monkeypatch.setitem(sys.modules, package, None)
+    monkeypatch.setattr(doctor, "CHECKS", {"stats extra": doctor.stats})
+    assert doctor.run() == [
+        {
+            "check": "stats extra",
+            "status": "missing",
+            "detail": "missing rasterio, exactextract: pip install 'ftw-cli[stats]'",
+        }
+    ]

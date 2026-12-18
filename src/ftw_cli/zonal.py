@@ -4,22 +4,27 @@ exactextract weights every pixel by the fraction of it inside the field, so a fi
 smaller than a pixel still gets statistics and edge pixels count for what they overlap.
 """
 
+from __future__ import annotations
+
 import json
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import duckdb
 import pyarrow as pa
-import rasterio
-from exactextract import exact_extract
-from exactextract.feature import JSONFeatureSource
-from exactextract.raster import RasterioRasterSource
 
 from ftw_cli import fiboa, vectors
+from ftw_cli.errors import ValidationError
+from ftw_cli.extras import needs
+
+if TYPE_CHECKING:
+    import rasterio
 
 STATS = ("mean", "stdev", "min", "max", "count")
 
 
+@needs("stats")
 def add(
     fields: Path, rasters: list[Path], out: Path, bands: list[int] | None = None
 ) -> dict:
@@ -27,15 +32,21 @@ def add(
 
     Columns are ``{band}_{stat}``, where ``band`` is the band's description or
     ``{raster}_b{n}``. ``count`` is the number of pixels, weighted by coverage.
+
+    Returns a dict with ``path`` and the number of ``fields`` written.
+
+    Raises ``ValidationError`` for an unreadable ``fields`` file or raster, or a band
+    a raster doesn't have, and ``OutputError`` if ``out`` can't be written.
     """
     vectors.check(out)
     con = vectors.connect()
     # A multi-part field is measured as the one Polygon it is written as.
-    con.execute(
-        "create table fields as select *, row_number() over () - 1 as _row from ("
-        f"select * replace ({vectors.polygon()} as geometry) from {vectors.source(fields)}"
-        ") where geometry is not null"
-    )
+    with vectors.reading(fields, "fields"):
+        con.execute(
+            "create table fields as select *, row_number() over () - 1 as _row from ("
+            f"select * replace ({vectors.polygon()} as geometry) from {vectors.source(fields)}"
+            ") where geometry is not null"
+        )
     [(crs,)] = con.execute("select any_value(ST_CRS(geometry)) from fields").fetchall()
     crs = "EPSG:4326" if crs in (None, "OGC:CRS84") else crs
     taken = {d[0] for d in con.execute("select * from fields limit 0").description}
@@ -69,8 +80,26 @@ def _stats(
     bands: list[int] | None,
     taken: set[str],
 ) -> pa.Table:
-    with rasterio.open(path) as ds:
+    import rasterio
+    from exactextract import exact_extract
+    from exactextract.feature import JSONFeatureSource
+    from exactextract.raster import RasterioRasterSource
+
+    try:
+        ds = rasterio.open(path)
+    except rasterio.errors.RasterioIOError as e:
+        raise ValidationError(
+            f"can't read {path}: {e}", param="raster", actual=str(path)
+        ) from e
+    with ds:
         chosen = bands or list(range(1, ds.count + 1))
+        if outside := [b for b in chosen if not 1 <= b <= ds.count]:
+            raise ValidationError(
+                f"{path} has bands 1..{ds.count}, not {outside}",
+                param="bands",
+                expected=f"1..{ds.count}",
+                actual=bands,
+            )
         names = [_name(ds, path, b, taken) for b in chosen]
         # Outlines traced from a raster have vertices on pixel edges, and a reprojection
         # round trip leaves them 1e-9 off; exactextract 0.3 then skips whole interior
@@ -78,7 +107,8 @@ def _stats(
         snap = abs(ds.res[0]) / 1e6
         rows = con.execute(
             "select _row, ST_AsGeoJSON(ST_ReducePrecision("
-            f"ST_Transform(geometry, '{crs}', '{ds.crs}'), {snap})) from fields order by _row"
+            f"ST_Transform(geometry, {vectors.quote(crs)}, {vectors.quote(ds.crs)}), {snap})) "
+            "from fields order by _row"
         ).fetchall()
         features = [
             {"type": "Feature", "properties": {"_row": r}, "geometry": json.loads(g)}

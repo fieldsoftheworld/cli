@@ -118,7 +118,8 @@ def _projjson(con: duckdb.DuckDBPyConnection, crs: str) -> dict:
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "crs.parquet"
         con.execute(
-            f"copy (select ST_SetCRS(ST_Point(0, 0), '{crs}') as geometry) to '{path}'"
+            "copy (select ST_SetCRS(ST_Point(0, 0), ?) as geometry) to ?",
+            [crs, str(path)],
         )
         return json.loads(pq.read_schema(path).metadata[b"geo"])["columns"]["geometry"][
             "crs"

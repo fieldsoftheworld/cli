@@ -51,6 +51,51 @@ jobs:
       - if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14'
         run: uv run pytest -m integration
 
+  base-only:
+    # The small install without extras: the library imports, base tests pass, and a
+    # function that needs an extra fails with the command that installs it.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          python-version: "3.14"
+          # Caching and keeping downloaded wheels are setup-uv's defaults since v10.
+          cache-suffix: ${{ github.job }}
+      - run: uv sync --locked
+      - run: uv run python -c "import ftw_cli"
+      # httpfs and spatial, which every DuckDB connection installs.
+      - uses: actions/cache@v6
+        with:
+          path: ~/.duckdb/extensions
+          key: duckdb-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+          restore-keys: duckdb-${{ runner.os }}-
+      # Tests that need an extra skip themselves.
+      - run: uv run pytest
+      - name: ftw predict exits 1 with the install command
+        run: |
+          touch imagery.tif
+          code=0
+          uv run ftw predict imagery.tif --out scores.tif 2> stderr.txt || code=$?
+          cat stderr.txt
+          test "$code" -eq 1
+          grep -F "pip install 'ftw-cli[inference]'" stderr.txt
+      - name: ftw_cli.predict raises InstallError before any work
+        run: |
+          uv run python - <<'EOF'
+          from pathlib import Path
+
+          import ftw_cli
+
+          try:
+              ftw_cli.predict(Path("imagery.tif"), Path("scores.tif"))
+          except ftw_cli.InstallError as e:
+              assert e.extra == "inference", e.extra
+              print(e)
+          else:
+              raise SystemExit("predict ran without the inference extra")
+          EOF
+
   conformance:
     # The outputs checked by the validators other tools use: fiboa's and rio-cogeo's.
     runs-on: ubuntu-latest
